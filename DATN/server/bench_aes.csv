@@ -1,0 +1,13 @@
+platform,algo,size,op,val
+Ubuntu,AES-CCM,16,enc,0.013460
+Ubuntu,AES-CCM,16,dec,0.006674
+Ubuntu,AES-CCM,16,throughput,9.509345
+Ubuntu,AES-CCM,64,enc,0.008175
+Ubuntu,AES-CCM,64,dec,0.007247
+Ubuntu,AES-CCM,64,throughput,62.627886
+Ubuntu,AES-CCM,256,enc,0.009251
+Ubuntu,AES-CCM,256,dec,0.008408
+Ubuntu,AES-CCM,256,throughput,221.370632
+Ubuntu,AES-CCM,1024,enc,0.008833
+Ubuntu,AES-CCM,1024,dec,0.008790
+Ubuntu,AES-CCM,1024,throughput,927.460728
