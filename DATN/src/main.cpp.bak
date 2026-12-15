@@ -1,0 +1,357 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <mbedtls/base64.h>
+#include <esp_system.h>
+#include <time.h>
+#include <vector>
+#include <string.h>
+
+#include "config.h"
+#include "root_ca.h"
+
+extern "C"
+{
+#include "mkv_ccm.h"
+#include "hkdf_sha256.h"
+}
+
+/* ------------------------------------------------------------------ */
+/* Trạng thái toàn cục                                                  */
+/* ------------------------------------------------------------------ */
+static Preferences prefs;
+static uint32_t g_session_id = 0;
+static uint32_t g_counter = 0;
+static uint8_t g_keyring[100][32];
+static const size_t MKV_CCM_AAD_LEN = 20;
+
+/* Magic dùng để phát hiện NVS chưa khởi tạo / hỏng */
+static const uint32_t NVS_MAGIC = 0x4D4B5631u; /* "MKV1" */
+
+/* ------------------------------------------------------------------ */
+/* Tiện ích                                                             */
+/* ------------------------------------------------------------------ */
+static uint8_t hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return (uint8_t)(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return (uint8_t)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F')
+        return (uint8_t)(c - 'A' + 10);
+    return 0;
+}
+
+static void hex_to_bytes(const char *hex, uint8_t *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        out[i] = (uint8_t)((hexval(hex[2 * i]) << 4) | hexval(hex[2 * i + 1]));
+    }
+}
+
+static String b64(const uint8_t *data, size_t len)
+{
+    size_t olen = 0;
+    mbedtls_base64_encode(nullptr, 0, &olen, data, len);
+    std::vector<uint8_t> out(olen + 1);
+    if (mbedtls_base64_encode(out.data(), out.size(), &olen, data, len) != 0)
+    {
+        return String("");
+    }
+    out[olen] = 0;
+    return String((char *)out.data());
+}
+
+static void write_u32_be(uint8_t *out, uint32_t value)
+{
+    out[0] = (uint8_t)(value >> 24);
+    out[1] = (uint8_t)(value >> 16);
+    out[2] = (uint8_t)(value >> 8);
+    out[3] = (uint8_t)value;
+}
+
+static void build_nonce(uint16_t device_id, uint32_t session_id,
+                        uint32_t counter, uint8_t key_id, uint8_t *nonce)
+{
+    nonce[0] = (uint8_t)(device_id >> 8);
+    nonce[1] = (uint8_t)device_id;
+    write_u32_be(nonce + 2, session_id);
+    write_u32_be(nonce + 6, counter);
+    nonce[10] = key_id;
+    nonce[11] = 0;
+    nonce[12] = 0;
+}
+
+static void build_aad(uint16_t device_id, uint32_t session_id,
+                      uint32_t counter, uint8_t key_id, uint8_t msg_type,
+                      uint32_t timestamp, uint8_t *aad)
+{
+    memset(aad, 0, MKV_CCM_AAD_LEN);
+    aad[0] = 1;
+    aad[1] = (uint8_t)(device_id >> 8);
+    aad[2] = (uint8_t)device_id;
+    write_u32_be(aad + 3, session_id);
+    write_u32_be(aad + 7, counter);
+    aad[11] = key_id;
+    aad[12] = msg_type;
+    write_u32_be(aad + 13, timestamp);
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyring: sinh 100 khóa bằng HKDF-SHA256 từ master key                */
+/* ------------------------------------------------------------------ */
+static void derive_keyring()
+{
+    uint8_t master[32];
+    hex_to_bytes(MKV_MASTER_KEY_HEX, master, 32);
+
+    /* salt = device_id (2 byte big-endian) */
+    uint8_t salt[2] = {
+        (uint8_t)(DEVICE_ID >> 8),
+        (uint8_t)(DEVICE_ID & 0xff)};
+
+    for (int i = 0; i < 100; i++)
+    {
+        char info[64];
+        snprintf(info, sizeof(info), "MKV-CCM-KEYRING-v1/slot-%02d", i);
+        hkdf_sha256(salt, sizeof(salt),
+                    master, sizeof(master),
+                    (const uint8_t *)info, strlen(info),
+                    g_keyring[i], 32);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Quản lý session/counter trong NVS                                    */
+/* ------------------------------------------------------------------ */
+static void load_or_create_session()
+{
+    prefs.begin("mkv-session", false);
+
+    uint32_t magic = prefs.getUInt("magic", 0);
+    g_session_id = prefs.getUInt("sid", 0);
+    g_counter = prefs.getUInt("ctr", 0);
+
+    /*
+     * Sinh session mới nếu:
+     *  - NVS chưa có magic hợp lệ (lần đầu hoặc bị xóa);
+     *  - session_id = 0;
+     *  - counter gần chạm ngưỡng 32-bit (0xFFFFFF00) để tránh tràn.
+     */
+    bool need_new = (magic != NVS_MAGIC) ||
+                    (g_session_id == 0) ||
+                    (g_counter > 0xFFFFFF00u);
+
+    if (need_new)
+    {
+        g_session_id = esp_random();
+        if (g_session_id == 0)
+            g_session_id = 1;
+        g_counter = 0;
+        prefs.putUInt("magic", NVS_MAGIC);
+        prefs.putUInt("sid", g_session_id);
+        prefs.putUInt("ctr", g_counter);
+        Serial.printf("[NVS] new session_id=%u counter=0\n",
+                      (unsigned)g_session_id);
+    }
+    else
+    {
+        Serial.printf("[NVS] resumed session_id=%u counter=%u\n",
+                      (unsigned)g_session_id, (unsigned)g_counter);
+    }
+
+    prefs.end();
+}
+
+static void save_counter()
+{
+    prefs.begin("mkv-session", false);
+    prefs.putUInt("ctr", g_counter);
+    prefs.end();
+}
+
+/* ------------------------------------------------------------------ */
+/* Đồng bộ thời gian qua NTP                                            */
+/* ------------------------------------------------------------------ */
+static void sync_ntp()
+{
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+
+    Serial.print("[NTP] syncing");
+    time_t now = 0;
+    for (int i = 0; i < 20; i++)
+    { /* tối đa 10 giây */
+        now = time(nullptr);
+        if (now > 1700000000)
+            break; /* > 2023-11 */
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.printf("\n[NTP] time=%ld (%s)\n", (long)now,
+                  now > 1700000000 ? "OK" : "FAIL");
+}
+
+/* ------------------------------------------------------------------ */
+/* Gửi một bản tin telemetry                                            */
+/* ------------------------------------------------------------------ */
+static bool send_telemetry()
+{
+    uint8_t key_id = (uint8_t)(g_session_id % 100);
+    uint8_t nonce[CCM_NONCE_LEN];
+    uint8_t aad[MKV_CCM_AAD_LEN];
+    uint8_t tag[CCM_TAG_LEN];
+
+    uint32_t ts = (uint32_t)time(nullptr);
+
+    /* Nonce = device_id(2) | session_id(4) | counter(4) | key_id(1) | rsrv(2) */
+    build_nonce(DEVICE_ID, g_session_id, g_counter, key_id, nonce);
+
+    /* AAD  = ver(1) | device_id(2) | session_id(4) | counter(4)
+     *      | key_id(1) | msg_type(1) | timestamp(4) | rsrv(3) */
+    build_aad(DEVICE_ID, g_session_id, g_counter, key_id,
+              1 /* msg_type = telemetry */, ts, aad);
+
+    /* Payload JSON cảm biến */
+    char pt[192];
+    int ptlen = snprintf(pt, sizeof(pt),
+                         "{\"device_id\":%d,\"session_id\":%u,\"counter\":%u,"
+                         "\"temp\":%.2f,\"hum\":%.2f,\"ts\":%u}",
+                         DEVICE_ID,
+                         (unsigned)g_session_id,
+                         (unsigned)g_counter,
+                         20.0 + (esp_random() % 1000) / 100.0,
+                         50.0 + (esp_random() % 1000) / 100.0,
+                         (unsigned)ts);
+
+    /* Mã hóa MKV-CCM + đo encrypt_ms */
+    uint8_t ct[192];
+    mkv_ccm_ctx_t ccm_ctx;
+    if (!mkv_ccm_init(&ccm_ctx, g_keyring[key_id], KeyLen256))
+    {
+        Serial.println("[ERR] mkv_ccm_init failed");
+        return false;
+    }
+    unsigned long t0 = micros();
+    int rc = mkv_ccm_encrypt(&ccm_ctx, nonce,
+                             aad, sizeof(aad),
+                             (const uint8_t *)pt, (size_t)ptlen,
+                             ct, tag);
+    unsigned long t1 = micros();
+    double encrypt_ms = (t1 - t0) / 1000.0;
+
+    if (rc != 1)
+    {
+        Serial.printf("[ERR] mkv_ccm_encrypt rc=%d\n", rc);
+        return false;
+    }
+
+    Serial.printf("[METRIC] device=%d counter=%u encrypt_ms=%.3f\n",
+                  DEVICE_ID, (unsigned)g_counter, encrypt_ms);
+
+    /* Đóng gói HTTP body */
+    String body = "{";
+    body += "\"device_id\":" + String(DEVICE_ID) + ",";
+    body += "\"session_id\":" + String(g_session_id) + ",";
+    body += "\"counter\":" + String(g_counter) + ",";
+    body += "\"key_id\":" + String(key_id) + ",";
+    body += "\"msg_type\":1,";
+    body += "\"timestamp\":" + String(ts) + ",";
+    body += "\"ciphertext_b64\":\"" + b64(ct, (size_t)ptlen) + "\",";
+    body += "\"tag_b64\":\"" + b64(tag, CCM_TAG_LEN) + "\"";
+    body += "}";
+
+    /* Gửi HTTPS (hoặc HTTP nếu LAB_HTTP=1) */
+    int httpCode = -1;
+    String resp = "";
+
+#if LAB_HTTP
+    WiFiClient client;
+    HTTPClient http;
+    http.begin(client, SERVER_URL);
+#else
+    WiFiClientSecure client;
+    if (LAB_INSECURE_TLS)
+    {
+        client.setInsecure();
+    }
+    else
+    {
+        client.setCACert(ROOT_CA);
+    }
+    HTTPClient http;
+    http.begin(client, SERVER_URL);
+#endif
+
+    http.setTimeout(10000);
+    http.addHeader("Content-Type", "application/json");
+    httpCode = http.POST(body);
+    if (httpCode > 0)
+        resp = http.getString();
+    http.end();
+
+    double decrypt_ms = 0.0;
+
+    if (httpCode == 200)
+    {
+        const char *p = strstr(resp.c_str(), "\"decrypt_ms\":");
+        if (p)
+        {
+            decrypt_ms = atof(p + 14); // 14 là độ dài của chuỗi "decrypt_ms":
+        }
+        g_counter++;
+        save_counter();
+    }
+    Serial.printf("[METRIC] device=%d counter=%u encrypt_ms=%.3f decrypt_ms=%.3f\n",
+                  DEVICE_ID, (unsigned)g_counter - (httpCode == 200 ? 1 : 0), encrypt_ms, decrypt_ms);
+    return (httpCode == 200);
+}
+
+/* ------------------------------------------------------------------ */
+/* setup / loop                                                         */
+/* ------------------------------------------------------------------ */
+void setup()
+{
+    Serial.begin(115200);
+    delay(1000);
+
+    Serial.println("\n=== MKV-CCM IoT Device ===");
+
+    derive_keyring();
+    load_or_create_session();
+
+    Serial.printf("[CFG] DEVICE_ID=%d session_id=%u counter=%u key_id=%u\n",
+                  DEVICE_ID,
+                  (unsigned)g_session_id,
+                  (unsigned)g_counter,
+                  (unsigned)(g_session_id % 100));
+#if LAB_HTTP
+    Serial.println("[CFG] mode = HTTP (LAB)");
+#else
+    Serial.println("[CFG] mode = HTTPS");
+#endif
+
+    /* Kết nối WiFi */
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.printf("[WiFi] connecting to %s", WIFI_SSID);
+    while (WiFi.status() != WL_CONNECTED)
+    {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.printf("\n[WiFi] connected, IP=%s RSSI=%d\n",
+                  WiFi.localIP().toString().c_str(), WiFi.RSSI());
+
+    /* Đồng bộ NTP để timestamp hợp lệ (server có MAX_TIMESTAMP_SKEW_SEC) */
+    sync_ntp();
+}
+
+void loop()
+{
+    send_telemetry();
+    Serial.println();
+    delay(5000);
+}

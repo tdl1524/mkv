@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>MKV-CCM IoT Security Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Hệ thống giám sát an toàn thông tin IoT — MKV-CCM</h1>
+    <div id="alert-banner" class="alert-banner hidden">⚠ Phát hiện bất thường bảo mật!</div>
+  </header>
+
+  <section class="stats">
+    <div class="card"><h3>Tổng bản tin</h3><div id="stat-total">-</div></div>
+    <div class="card"><h3>Hợp lệ</h3><div id="stat-accepted" class="ok">-</div></div>
+    <div class="card"><h3>Không hợp lệ</h3><div id="stat-rejected" class="bad">-</div></div>
+    <div class="card"><h3>Tag invalid</h3><div id="stat-tag" class="bad">-</div></div>
+    <div class="card"><h3>Phát lại</h3><div id="stat-replay" class="bad">-</div></div>
+    <div class="card"><h3>ARP change</h3><div id="stat-arp" class="bad">-</div></div>
+  </section>
+
+  <section>
+    <h2>Trạng thái thiết bị</h2>
+    <div id="devices" class="devices"></div>
+  </section>
+
+  <section>
+    <h2>Nhật ký sự kiện (50 gần nhất)</h2>
+    <table id="events-table">
+      <thead>
+        <tr>
+          <th>Thời gian</th><th>Device</th><th>Session</th>
+          <th>Counter</th><th>Event</th><th>Kết quả</th><th>Mức độ</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
